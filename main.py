@@ -209,7 +209,10 @@ def astar_search(grid, stride, start, goal, expansion_cap):
 
     Popping each bucket last-in-first-out makes equal-f expansions run
     depth-first toward the goal, which collapses the wide equal-cost
-    plateau of open grids. Returns the exact distance, -1 when the
+    plateau of open grids. Neighbours are pushed away-from-goal first
+    and toward-goal last, with the axis holding the larger remaining
+    distance pushed last inside each group, so the stack dives along
+    the dominant axis first. Returns the exact distance, -1 when the
     goal is unreachable, or None when the expansion cap is exceeded.
     """
     open_cells = grid.translate(OPEN_TAB)
@@ -232,8 +235,11 @@ def astar_search(grid, stride, start, goal, expansion_cap):
             continue
         cell = bucket.pop()
         r, c = divmod(cell, st)
-        h_cell = abs(r - er) + abs(c - ec)
-        g_cell = f_now - h_cell
+        dr = r - er
+        dc = c - ec
+        adr = dr if dr >= 0 else -dr
+        adc = dc if dc >= 0 else -dc
+        g_cell = f_now - adr - adc
         if gscore[cell] != g_cell + 1:
             continue
         if cell == goal:
@@ -241,29 +247,45 @@ def astar_search(grid, stride, start, goal, expansion_cap):
         expansions += 1
         if expansions > expansion_cap:
             return None
-        g_next = g_cell + 1
-        stored = g_next + 1
-        cand = []
-        nb = cell - 1
-        if open_cells[nb] and (not gscore[nb] or stored < gscore[nb]):
-            cand.append((g_next + h_cell + (-1 if c > ec else 1), nb))
-        nb = cell + 1
-        if open_cells[nb] and (not gscore[nb] or stored < gscore[nb]):
-            cand.append((g_next + h_cell + (-1 if c < ec else 1), nb))
-        nb = cell - st
-        if open_cells[nb] and (not gscore[nb] or stored < gscore[nb]):
-            cand.append((g_next + h_cell + (-1 if r > er else 1), nb))
-        nb = cell + st
-        if open_cells[nb] and (not gscore[nb] or stored < gscore[nb]):
-            cand.append((g_next + h_cell + (-1 if r < er else 1), nb))
-        cand.sort(reverse=True)
-        for f_val, nb in cand:
-            gscore[nb] = stored
-            bk = bucket_get(f_val)
-            if bk is None:
-                buckets[f_val] = [nb]
-            else:
-                bk.append(nb)
+        stored = g_cell + 2
+        f_lo = f_now
+        f_hi = f_now + 2
+        if dr > 0:
+            v_lo = cell - st
+            v_hi = cell + st
+            fv_lo = f_lo
+        elif dr < 0:
+            v_lo = cell + st
+            v_hi = cell - st
+            fv_lo = f_lo
+        else:
+            v_lo = cell - st
+            v_hi = cell + st
+            fv_lo = f_hi
+        if dc > 0:
+            h_lo = cell - 1
+            h_hi = cell + 1
+            fh_lo = f_lo
+        elif dc < 0:
+            h_lo = cell + 1
+            h_hi = cell - 1
+            fh_lo = f_lo
+        else:
+            h_lo = cell - 1
+            h_hi = cell + 1
+            fh_lo = f_hi
+        if adr >= adc:
+            seq = ((h_hi, f_hi), (v_hi, f_hi), (h_lo, fh_lo), (v_lo, fv_lo))
+        else:
+            seq = ((v_hi, f_hi), (h_hi, f_hi), (v_lo, fv_lo), (h_lo, fh_lo))
+        for nb, f_val in seq:
+            if open_cells[nb] and (not gscore[nb] or stored < gscore[nb]):
+                gscore[nb] = stored
+                bk = bucket_get(f_val)
+                if bk is None:
+                    buckets[f_val] = [nb]
+                else:
+                    bk.append(nb)
     return -1
 
 
@@ -292,6 +314,21 @@ def solve_maze(block):
     open_count = open_bits.bit_count()
     run_starts = (open_bits & ~left).bit_count()
     mean_run = open_count / run_starts
+    wall_density = walls / (rows * cols)
+    level_cap = int(1200.0 * open_count / len(block)) + 64
+    if mean_run >= 40.0 and wall_density <= 0.05:
+        # Long runs with almost no walls: an open grid with scattered
+        # obstacles. A* dives straight at the goal there, while the
+        # segment solver pays per run; with few runs the segment
+        # solver is cheaper and also settles no-path grids at once.
+        if run_starts >= 800:
+            result = astar_search(padded, stride, start + stride, goal + stride, open_count // 4 + 500)
+            if result is not None:
+                return result
+            result = bitset_bfs(open_bits, stride, start, goal, level_cap)
+            if result is not None:
+                return result
+        return segment_solve(block)
     if mean_run >= 55.0:
         return segment_solve(block)
     right = (open_bits >> 1) & open_bits
@@ -304,12 +341,10 @@ def solve_maze(block):
         return segment_solve(block)
     if corridor_share >= 0.87:
         return plain_bfs(padded, stride, start + stride, goal + stride)
-    wall_density = walls / (rows * cols)
-    if wall_density <= 0.20 or (corridor_share >= 0.55 and open_count / run_starts <= 3.5 and wall_density <= 0.30):
+    if wall_density <= 0.20 or (corridor_share <= 0.40 and wall_density <= 0.32 and mean_run <= 4.5) or (corridor_share >= 0.55 and mean_run <= 3.5 and wall_density <= 0.30):
         result = astar_search(padded, stride, start + stride, goal + stride, open_count // 4 + 500)
         if result is not None:
             return result
-    level_cap = int(1200.0 * open_count / len(block)) + 64
     result = bitset_bfs(open_bits, stride, start, goal, level_cap)
     if result is None:
         return plain_bfs(padded, stride, start + stride, goal + stride)
